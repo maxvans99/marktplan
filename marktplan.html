@@ -479,7 +479,7 @@ function reportCloudError(e) {
 // ─── PERSISTENZ (localStorage) ───────────────────────────────────────────────
 const LS_PREFIX  = "marktplan:";
 const LS_VERSION = "1"; // bei zukünftiger Struktur-Änderung hochzählen
-const APP_BUILD  = "20261123-11"; // bei jedem Deploy aktualisieren → erzwingt Auto-Reload
+const APP_BUILD  = "20261211-3"; // bei jedem Deploy aktualisieren → erzwingt Auto-Reload
 
 function clearAllPersistedState() {
   try {
@@ -796,6 +796,9 @@ function defaultDelivery() {
 // Deadline: standardmäßig 5 Tage vor Wochenbeginn (Mi 23:59 der Vorwoche), 23:59 Uhr — danach kein Eintragen mehr für diese Woche.
 // Admin kann den Vorlauf (Tage vor Wochenbeginn) global einstellen.
 const DEFAULT_DEADLINE_DAYS = 5;
+// Arbeitstage je Markt (0 = Montag … 6 = Sonntag). Standard Mo–Sa; der Admin kann das je Markt ändern (z. B. Sonntag dazu).
+const DEFAULT_OPEN_DAYS = [0, 1, 2, 3, 4, 5];
+const weekdayIdx = d => (d.getDay() + 6) % 7; // Date.getDay(): 0 = So → 6
 function getDeadline(weekStart, daysBefore = DEFAULT_DEADLINE_DAYS) {
   const d = addDays(weekStart, -daysBefore); d.setHours(23, 59, 59, 999); return d;
 }
@@ -855,12 +858,11 @@ function getKW(date) {
 const SEED_EMP = [];
 
 // ArbZG: ab 6h Arbeit 30min Pause, ab 9h 45min
-function calcBreakMin(startTime, endTime) {
-  const [sh, sm] = startTime.split(":").map(Number);
-  const [eh, em] = endTime.split(":").map(Number);
-  const h = ((eh * 60 + em) - (sh * 60 + sm)) / 60;
-  return h >= 9 ? 45 : h >= 6 ? 30 : 0;
-}
+const clockMin = t => { const [h, m] = t.split(":").map(Number); return h * 60 + m; };
+const breakMinFor = grossMin => grossMin >= 540 ? 45 : grossMin >= 360 ? 30 : 0;
+function calcBreakMin(startTime, endTime) { return breakMinFor(clockMin(endTime) - clockMin(startTime)); }
+// Bezahlte/gezählte Arbeitszeit einer Schicht in Minuten = Dauer minus gesetzliche Pause
+function netMin(startTime, endTime) { const g = clockMin(endTime) - clockMin(startTime); return Math.max(0, g - breakMinFor(g)); }
 
 function mkSeedAvail() { return []; }
 
@@ -1000,15 +1002,22 @@ function App({ onSessionChange, logoutTick }) {
   }, [page, isAdmin]);
   useEffect(() => { if (logoutTick) handleLogout(); }, [logoutTick]);
 
+  // Abgabe-Protokoll: wann hat ein Mitarbeiter Verfügbarkeit/Abwesenheit abgegeben (nur Zeitpunkt und Anzahl Tage)
+  const [submissionLog, setSubmissionLog] = usePersistedState("submissionLog", []);
+  function logSubmission(empId, kind, weekISO, days) {
+    const nowMs = Date.now();
+    const cutoff = nowMs - 120 * 86400000;
+    setSubmissionLog(prev => [...prev.filter(l => l.at > cutoff), { id: uid(), employeeId: empId, marketId, weekStart: weekISO, kind, at: nowMs, days }].slice(-3000));
+  }
   const saveAvailability = (empId, avails) => {
-    setAvailability(prev => {
-      const ws = weekDates.map(fmtISO);
-      return [...prev.filter(a => !(a.employeeId === empId && ws.includes(a.date))), ...avails];
-    });
+    const ws = weekDates.map(fmtISO);
+    logSubmission(empId, "avail", ws[0], avails.length);
+    setAvailability(prev => [...prev.filter(a => !(a.employeeId === empId && ws.includes(a.date))), ...avails]);
   };
 
   // Ersetzt die Abwesenheits-Einträge eines Mitarbeiters für die übergebenen Tage (wochenweise, wie bei saveAvailability).
   const saveAbsences = (empId, ws, entries) => {
+    logSubmission(empId, "abs", ws[0], entries.length);
     setAbsences(prev => [...prev.filter(a => !(a.employeeId === empId && ws.includes(a.date))), ...entries]);
   };
 
@@ -1022,6 +1031,9 @@ function App({ onSessionChange, logoutTick }) {
   const [managerCreds, setManagerCreds] = usePersistedState("managerCreds", () => ({ ...DEFAULT_MANAGER_CREDS }));
   const [adminPwHash, setAdminPwHash] = usePersistedState("adminPwHash", null);
   // Kein Default-Passwort im Code – Admin muss beim ersten Start selbst eines setzen
+  const [openDaysByMarket, setOpenDaysByMarket] = usePersistedState("openDays", () =>
+    Object.fromEntries(MARKETS.map(m => [m.id, [...DEFAULT_OPEN_DAYS]]))
+  );
   const [deadlineDaysByMarket, setDeadlineDaysByMarket] = usePersistedState("deadlineDays", () =>
     Object.fromEntries(MARKETS.map(m => [m.id, DEFAULT_DEADLINE_DAYS]))
   );
@@ -1210,7 +1222,7 @@ function App({ onSessionChange, logoutTick }) {
   if (page === "employee") {
     const me = employees.find(e => e.id === myEmployeeId);
     return (
-      <EmployeeView {...common} me={me} marketId={marketId} planning={planningState[marketId] ?? {}} deadlineDays={deadlineDaysByMarket[marketId] ?? DEFAULT_DEADLINE_DAYS}
+      <EmployeeView {...common} me={me} marketId={marketId} planning={planningState[marketId] ?? {}} openDays={openDaysByMarket[marketId] ?? DEFAULT_OPEN_DAYS} deadlineDays={deadlineDaysByMarket[marketId] ?? DEFAULT_DEADLINE_DAYS}
         pushEnabled={pushTokens.some(t => t.employeeId === myEmployeeId)}
         onEnablePush={() => enablePushForEmployee(myEmployeeId, marketId)}
         onDisablePush={() => disablePushForEmployee(myEmployeeId)}
@@ -1245,6 +1257,10 @@ function App({ onSessionChange, logoutTick }) {
     <ManagerView {...common} marketId={marketId} onMarketChange={isAdmin ? setMarketId : null} isAdmin={isAdmin}
       deadlineDaysByMarket={deadlineDaysByMarket} onUpdateDeadlineDaysByMarket={setDeadlineDaysByMarket}
       onNotifyEmployees={(empIds, title, body) => notifyEmployees(marketId, empIds, title, body)}
+      submissionLog={submissionLog.filter(l => l.marketId === marketId)}
+      openDays={openDaysByMarket[marketId] ?? DEFAULT_OPEN_DAYS}
+      openDaysByMarket={openDaysByMarket}
+      onUpdateOpenDays={(mId, days) => setOpenDaysByMarket(p => ({ ...p, [mId]: days }))}
       planning={planningState[marketId] ?? {}}
       onSetPlanning={(weekISO, entry) => setPlanningState(p => {
         const mk = { ...(p[marketId] ?? {}) };
@@ -1277,6 +1293,7 @@ function App({ onSessionChange, logoutTick }) {
         setAvailability(p => p.filter(a => a.employeeId !== empId));
         setShifts(p => p.filter(s => s.employeeId !== empId));
         setAbsences(p => p.filter(a => a.employeeId !== empId));
+        setSubmissionLog(p => p.filter(l => l.employeeId !== empId));
         setPushTokens(p => p.filter(t => t.employeeId !== empId));
       }}
       deliveryConfig={deliveryConfig[marketId] || { types: [], exceptions: [] }}
@@ -1617,7 +1634,7 @@ function CloudBadge() {
   );
 }
 
-function Sidebar({ role, marketId, isAdmin, onMarketChange, onLogout, empName, onChangePw, sbOpen, onClose, onShowDelivery, onShowImportPlan, onShowAddEmp, onShowRoles, onResetData, onShowManagerPw, onShowDeadline }) {
+function Sidebar({ role, marketId, isAdmin, onMarketChange, onLogout, empName, onChangePw, sbOpen, onClose, onShowDelivery, onShowImportPlan, onShowAddEmp, onShowRoles, onResetData, onShowManagerPw, onShowDeadline, onShowOpenDays }) {
   const market = MARKETS.find(m => m.id === marketId);
   const action = (fn) => () => { fn?.(); onClose(); };
   const [showResetModal, setShowResetModal] = useState(false);
@@ -1679,6 +1696,11 @@ function Sidebar({ role, marketId, isAdmin, onMarketChange, onLogout, empName, o
           {onShowManagerPw && (
             <div className="sb-item" onClick={onShowManagerPw}>
               <span style={{ fontSize: 13 }}>🔑</span> Marktleitungs-Passwörter
+            </div>
+          )}
+          {onShowOpenDays && (
+            <div className="sb-item" onClick={action(onShowOpenDays)}>
+              <span style={{ fontSize: 13 }}>🗓️</span> Arbeitstage
             </div>
           )}
           {onResetData && (
@@ -1778,7 +1800,7 @@ function PlanAlert({ entry, now }) {
   );
 }
 
-function EmployeeView({ me, marketId, availability, shifts, absences, onSaveAbsences, weekStart, weekDates, onWeekChange, onSave, onChangePassword, onLogout, deadlineDays, planning, pushEnabled, onEnablePush, onDisablePush }) {
+function EmployeeView({ me, marketId, availability, shifts, absences, onSaveAbsences, weekStart, weekDates, onWeekChange, onSave, onChangePassword, onLogout, deadlineDays, planning, openDays = DEFAULT_OPEN_DAYS, pushEnabled, onEnablePush, onDisablePush }) {
   const now = useNow(20000, JSON.stringify(planning ?? {}));
   const planCur = planEntry(planning, fmtISO(weekStart)); // Planungs-Eintrag der angezeigten Woche
   const planLocked = planLockedFor(planning, fmtISO(weekStart), now); // diese Woche ist für Eingaben geschlossen
@@ -1818,7 +1840,7 @@ function EmployeeView({ me, marketId, availability, shifts, absences, onSaveAbse
 
   function handleSave() {
     if (planLockedFor(planning, fmtISO(weekStart), Date.now())) return;
-    const avails = weekDates.filter(d => form[fmtISO(d)]?.on).map(d => ({
+    const avails = weekDates.filter(d => openDays.includes(weekdayIdx(d)) && form[fmtISO(d)]?.on).map(d => ({
       id: uid(), employeeId: me.id, date: fmtISO(d),
       startTime: form[fmtISO(d)].start, endTime: form[fmtISO(d)].end,
       ...(form[fmtISO(d)].note?.trim() ? { note: form[fmtISO(d)].note.trim() } : {}),
@@ -1840,7 +1862,7 @@ function EmployeeView({ me, marketId, availability, shifts, absences, onSaveAbse
 
   function handleSaveAbsences() {
     if (planLockedFor(planning, fmtISO(weekStart), Date.now())) return;
-    const entries = weekDates.filter(d => absForm[fmtISO(d)]?.on).map(d => ({
+    const entries = weekDates.filter(d => openDays.includes(weekdayIdx(d)) && absForm[fmtISO(d)]?.on).map(d => ({
       id: uid(), employeeId: me.id, date: fmtISO(d), note: absForm[fmtISO(d)].note?.trim() ?? "",
     }));
     onSaveAbsences(entries); setAbsSaved(true);
@@ -1939,6 +1961,13 @@ function EmployeeView({ me, marketId, availability, shifts, absences, onSaveAbse
             <div className="avcard" style={{ opacity: planLocked ? 0.6 : 1 }}>
               {weekDates.map((d, i) => {
                 const ds = fmtISO(d); const day = absForm[ds] || { on: false, note: "" };
+                if (!openDays.includes(i)) return (
+                  <div key={ds} className="av-row" style={{ opacity: .55 }}>
+                    <div className="av-d">{DAY_NAMES[i]}</div>
+                    <div className="av-date">{fmtShort(d)}</div>
+                    <div className="av-none">Kein Arbeitstag</div>
+                  </div>
+                );
                 return (
                   <div key={ds} className="av-row">
                     <div className="av-d">{DAY_NAMES[i]}</div>
@@ -1976,6 +2005,13 @@ function EmployeeView({ me, marketId, availability, shifts, absences, onSaveAbse
         <div className="avcard" style={{ opacity: locked ? 0.6 : 1 }}>
           {weekDates.map((d, i) => {
             const ds = fmtISO(d); const day = form[ds] || { on: false, start: "08:00", end: "16:00" };
+            if (!openDays.includes(i)) return (
+              <div key={ds} className="av-row" style={{ opacity: .55 }}>
+                <div className="av-d">{DAY_NAMES[i]}</div>
+                <div className="av-date">{fmtShort(d)}</div>
+                <div className="av-none">Kein Arbeitstag</div>
+              </div>
+            );
             return (
               <div key={ds} className="av-row">
                 <div className="av-d">{DAY_NAMES[i]}</div>
@@ -2860,6 +2896,49 @@ function RolesModal({ roles, thresholds: initThresholds, marketHours: initMh, on
   );
 }
 
+// ─── ARBEITSTAGE MODAL (nur Admin): an welchen Wochentagen arbeitet ein Markt ─────
+function OpenDaysModal({ openDaysByMarket, onSave, onClose }) {
+  const [draft, setDraft] = useState(() => Object.fromEntries(MARKETS.map(m => [m.id, [...(openDaysByMarket[m.id] ?? DEFAULT_OPEN_DAYS)]])));
+  const toggle = (mId, i) => setDraft(p => {
+    const cur = p[mId]; const next = cur.includes(i) ? cur.filter(x => x !== i) : [...cur, i].sort((a, b) => a - b);
+    return { ...p, [mId]: next };
+  });
+  const valid = MARKETS.every(m => draft[m.id].length > 0);
+  return (
+    <div className="ov" onClick={onClose}>
+      <div className="modal" style={{ width: "min(440px, calc(100vw - 24px))", maxHeight: "90vh", overflowY: "auto" }} onClick={e => e.stopPropagation()}>
+        <div className="modal-t">🗓️ Arbeitstage</div>
+        <div className="modal-s">An welchen Wochentagen arbeitet der Markt? Mitarbeiter können sich nur an diesen Tagen eintragen, und der Auto-Plan plant nur an diesen Tagen.</div>
+        {MARKETS.map(m => (
+          <div key={m.id} className="field">
+            <label>{m.name}</label>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
+              {DAY_NAMES.map((dn, i) => {
+                const on = draft[m.id].includes(i);
+                return (
+                  <button key={i} type="button" onClick={() => toggle(m.id, i)}
+                    style={{ padding: "6px 11px", borderRadius: 7, fontSize: 13, fontWeight: 700, cursor: "pointer",
+                      border: `1.5px solid ${on ? "#3B82F6" : "#E2E8F0"}`, background: on ? "#DBEAFE" : "#F8FAFC", color: on ? "#1D4ED8" : "#94A3B8" }}>
+                    {dn}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+        {!valid && <div style={{ fontSize: 12, color: "#DC2626", marginBottom: 6 }}>⚠️ Jeder Markt braucht mindestens einen Arbeitstag.</div>}
+        <div className="macts">
+          <button className="btn-cancel" onClick={onClose}>Abbrechen</button>
+          <button className="btn-ok" disabled={!valid} onClick={() => {
+            MARKETS.forEach(m => { if (JSON.stringify(draft[m.id]) !== JSON.stringify(openDaysByMarket[m.id] ?? DEFAULT_OPEN_DAYS)) onSave(m.id, draft[m.id]); });
+            onClose();
+          }}>Speichern</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ─── EINTRAGEFRIST MODAL (fragt zuerst nach dem Markt, dann Tage + Mini-Kalender) ─
 function DeadlineModal({ deadlineDaysByMarket, onSave, onClose, fixedMarketId = null }) {
   const [marketId, setMarketId] = useState(fixedMarketId);
@@ -3010,7 +3089,7 @@ function DeadlineMarketEditor({ marketId, marketName, deadlineDaysByMarket, onSa
 }
 
 // ─── MARKTLEITUNG-ANSICHT ─────────────────────────────────────────────────────
-function ZeitkontoModal({ emp, shifts, onClose }) {
+function ZeitkontoModal({ emp, shifts, log = [], onClose }) {
   // Letzte 8 Wochen + aktuelle Woche
   const weeks = useMemo(() => {
     const result = [];
@@ -3020,13 +3099,7 @@ function ZeitkontoModal({ emp, shifts, onClose }) {
       mon.setDate(mon.getDate() - i * 7);
       const days = Array.from({ length: 7 }, (_, d) => fmtISO(addDays(mon, d)));
       const empShifts = shifts.filter(s => s.employeeId === emp.id && days.includes(s.date));
-      const ist = empShifts.reduce((sum, s) => {
-        const [sh, sm] = s.startTime.split(":").map(Number);
-        const [eh, em] = s.endTime.split(":").map(Number);
-        const gross = ((eh * 60 + em) - (sh * 60 + sm)) / 60;
-        const pause = gross >= 9 ? 0.75 : gross >= 6 ? 0.5 : 0;
-        return sum + Math.max(0, gross - pause);
-      }, 0);
+      const ist = empShifts.reduce((sum, s) => sum + netMin(s.startTime, s.endTime) / 60, 0);
       const label = `KW ${String(getISOWeek(mon)).padStart(2,"0")} · ${mon.toLocaleDateString("de-DE",{day:"2-digit",month:"2-digit"})}`;
       result.push({ label, ist: Math.round(ist * 10) / 10, days, mon });
     }
@@ -3055,7 +3128,7 @@ function ZeitkontoModal({ emp, shifts, onClose }) {
           Gesamt Ist: <strong>{totalIst}h</strong> &nbsp;|&nbsp;
           Saldo: <strong style={{ color: diff >= 0 ? "#059669" : "#DC2626" }}>{diff >= 0 ? "+" : ""}{diff}h</strong>
         </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 380, overflowY: "auto" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 230, overflowY: "auto" }}>
           {weeks.map((w, i) => {
             const d = Math.round((w.ist - soll) * 10) / 10;
             const pct = soll > 0 ? Math.min(100, Math.round((w.ist / soll) * 100)) : 0;
@@ -3078,13 +3151,35 @@ function ZeitkontoModal({ emp, shifts, onClose }) {
             );
           })}
         </div>
+        {/* Abgabe-Protokoll: wann hat der Mitarbeiter Verfügbarkeit/Abwesenheit abgegeben */}
+        <div style={{ marginTop: 14, paddingTop: 10, borderTop: "1px solid #E2E8F0" }}>
+          <div style={{ fontSize: 11, fontWeight: 700, color: "#64748B", textTransform: "uppercase", letterSpacing: ".04em", marginBottom: 6 }}>Abgaben (Protokoll)</div>
+          {log.length === 0
+            ? <div style={{ fontSize: 12, color: "#94A3B8" }}>Noch keine Abgabe aufgezeichnet.</div>
+            : <div style={{ maxHeight: 130, overflowY: "auto", display: "flex", flexDirection: "column", gap: 3 }}>
+                {[...log].sort((a, b) => b.at - a.at).slice(0, 25).map(l => {
+                  const kw = `KW ${getKW(new Date(l.weekStart + "T12:00:00"))}`;
+                  const what = l.kind === "abs"
+                    ? (l.days > 0 ? `Abwesenheit · ${l.days} Tag${l.days === 1 ? "" : "e"}` : "Abwesenheit · keine eingetragen")
+                    : (l.days > 0 ? `Verfügbarkeit · ${l.days} Tag${l.days === 1 ? "" : "e"}` : "Verfügbarkeit · keine Tage");
+                  return (
+                    <div key={l.id} style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 12, color: "#475569" }}>
+                      <span>{what} <span style={{ color: "#94A3B8" }}>({kw})</span></span>
+                      <span style={{ whiteSpace: "nowrap", color: "#64748B" }}>{new Date(l.at).toLocaleString("de-DE", { weekday: "short", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}</span>
+                    </div>
+                  );
+                })}
+              </div>}
+          <div style={{ fontSize: 10, color: "#94A3B8", marginTop: 4 }}>Nur Abgaben, die der Mitarbeiter selbst gespeichert hat, seit es dieses Protokoll gibt.</div>
+        </div>
         <button className="btn-primary" style={{ marginTop: 16 }} onClick={onClose}>Schließen</button>
       </div>
     </div>
   );
 }
 
-function ManagerView({ marketId, onMarketChange, isAdmin, employees, availability, shifts, absences, weekStart, weekDates, onWeekChange, onAddShift, onDelShift, onAddEmployee, onDeleteEmployee, onUpdateEmployee, deliveryConfig, onUpdateDelivery, roles, thresholds, marketHours, onUpdateRoles, onUpdateMarketHours, onBulkAddShifts, onReplaceShifts, onImportAbsences, onSetAbsence, onDelAbsence, onLogout, onResetData, managerCreds, onUpdateManagerCreds, deadlineDaysByMarket, onUpdateDeadlineDaysByMarket, onDownloadBackup, onNotifyEmployees, planning, onSetPlanning }) {
+function ManagerView({ marketId, onMarketChange, isAdmin, employees, availability, shifts, absences, weekStart, weekDates, onWeekChange, onAddShift, onDelShift, onAddEmployee, onDeleteEmployee, onUpdateEmployee, deliveryConfig, onUpdateDelivery, roles, thresholds, marketHours, onUpdateRoles, onUpdateMarketHours, onBulkAddShifts, onReplaceShifts, onImportAbsences, onSetAbsence, onDelAbsence, onLogout, onResetData, managerCreds, onUpdateManagerCreds, deadlineDaysByMarket, onUpdateDeadlineDaysByMarket, onDownloadBackup, onNotifyEmployees, planning, onSetPlanning, submissionLog, openDays = DEFAULT_OPEN_DAYS, openDaysByMarket, onUpdateOpenDays }) {
+  const [showOpenDays, setShowOpenDays] = useState(false);
   const now = useNow(20000, JSON.stringify(planning ?? {}));
   const planCur = planEntry(planning, fmtISO(weekStart)); // Planungs-Eintrag der angezeigten Woche
   const planPhase = !planCur ? "none" : now < planCur.lockAt ? "pending" : planCur.done ? "done" : "locked";
@@ -3235,11 +3330,8 @@ function ManagerView({ marketId, onMarketChange, isAdmin, employees, availabilit
     const m = {}; autoPlanProposal.forEach(s => { m[`${s.employeeId}:${s.date}`] = s; }); return m;
   }, [autoPlanProposal]);
 
-  function calcHours(start, end) {
-    const [sh, sm] = start.split(":").map(Number);
-    const [eh, em] = end.split(":").map(Number);
-    return Math.round(((eh * 60 + em) - (sh * 60 + sm)) / 60 * 10) / 10;
-  }
+  // Stunden einer Schicht nach Abzug der gesetzlichen Pause (ArbZG), ungerundet — gerundet wird erst die Summe
+  function calcHours(start, end) { return netMin(start, end) / 60; }
 
   const { totalAvail, totalShifts, totalIstHours } = useMemo(() => {
     const weekSet = new Set(weekStrs);
@@ -3348,6 +3440,7 @@ function ManagerView({ marketId, onMarketChange, isAdmin, employees, availabilit
         onShowRoles={() => setShowRoles(true)}
         onShowManagerPw={isAdmin ? () => setShowManagerPw(true) : null}
         onShowDeadline={() => setShowDeadline(true)}
+        onShowOpenDays={isAdmin ? () => setShowOpenDays(true) : null}
         onResetData={onResetData} />
       <div className="main">
         <div className="ph">
@@ -3451,7 +3544,7 @@ function ManagerView({ marketId, onMarketChange, isAdmin, employees, availabilit
                 const planned = {};
                 mktEmps.forEach(e => { planned[e.id] = 0; });
                 shifts.filter(s => weekSet.has(s.date) && mktEmpIdSet.has(s.employeeId))
-                  .forEach(s => { planned[s.employeeId] = (planned[s.employeeId] ?? 0) + (toMin(s.endTime) - toMin(s.startTime)); });
+                  .forEach(s => { planned[s.employeeId] = (planned[s.employeeId] ?? 0) + netMin(s.startTime, s.endTime); });
 
                 // Abteilungs-Soll-Stunden-Tracking pro Schichttyp (Früh/Mittel/Spät)
                 // roleTargetMin[roleName][typ] = Soll-Minuten, rolePlannedMin[roleName][typ] = Ist-Minuten
@@ -3507,12 +3600,13 @@ function ManagerView({ marketId, onMarketChange, isAdmin, employees, availabilit
                     if (nb) assignedRoles = [nb];
                   }
                   newShifts.push({ id: uid(), employeeId: emp.id, date: a.date, startTime: startStr, endTime: fmtT(endMin), roles: assignedRoles });
-                  planned[emp.id] = (planned[emp.id] ?? 0) + shiftMin;
+                  planned[emp.id] = (planned[emp.id] ?? 0) + (shiftMin - breakMinFor(shiftMin)); // netto, nach gesetzlicher Pause
                   assignedRoles.forEach(rn => { if (rolePlannedMin[rn]) rolePlannedMin[rn][shiftTyp] = (rolePlannedMin[rn][shiftTyp] ?? 0) + shiftMin; });
                   return true;
                 };
 
                 weekDates.forEach((d, dayIdx) => {
+                  if (!openDays.includes(weekdayIdx(d))) return; // kein Arbeitstag laut Admin-Einstellung — nie automatisch planen
                   const ds = fmtISO(d);
 
                   // Ist heute ein Liefertag?
@@ -4166,6 +4260,13 @@ function ManagerView({ marketId, onMarketChange, isAdmin, employees, availabilit
         );
       })()}
 
+      {/* Arbeitstage je Markt (nur Admin) */}
+      {showOpenDays && isAdmin && (
+        <OpenDaysModal openDaysByMarket={openDaysByMarket ?? {}}
+          onSave={(mId, days) => { onUpdateOpenDays(mId, days); flash("✓ Arbeitstage gespeichert"); }}
+          onClose={() => setShowOpenDays(false)} />
+      )}
+
       {/* Eintragefrist Modal — Admin wählt zuerst den Markt, die Marktleitung ändert nur ihren eigenen */}
       {showDeadline && (
         <DeadlineModal deadlineDaysByMarket={deadlineDaysByMarket ?? {}} fixedMarketId={isAdmin ? null : marketId}
@@ -4174,7 +4275,7 @@ function ManagerView({ marketId, onMarketChange, isAdmin, employees, availabilit
       )}
 
       {/* Zeitkonto Modal */}
-      {zeitkontoEmp && <ZeitkontoModal emp={zeitkontoEmp} shifts={shifts} onClose={() => setZeitkontoEmp(null)} />}
+      {zeitkontoEmp && <ZeitkontoModal emp={zeitkontoEmp} shifts={shifts} log={(submissionLog ?? []).filter(l => l.employeeId === zeitkontoEmp.id)} onClose={() => setZeitkontoEmp(null)} />}
 
       {/* Proposal bearbeiten Modal */}
       {editProposal && (() => {
